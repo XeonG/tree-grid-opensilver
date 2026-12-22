@@ -99,6 +99,14 @@ namespace TreeGrid.Wpf
         private bool _dropIntoGroupArea;
         private TreeGridColumn _headerDragColumn;
         private Point _headerDragOrigin;
+#if OPENSILVER
+        // The grid that last opened a context menu, and the menu itself. Only one
+        // menu is open at a time, so one static owner is enough for the
+        // popup-click hook in OnPreviewRightButtonDownAnywhere.
+        private static TreeGridControl _contextMenuOwner;
+        private static bool _reopenPending;
+        private ContextMenu _openContextMenu;
+#endif
         private bool _headerDragging;
         private int _groupDropIndex = -1;
         private GroupingChangedEventArgs _pendingGroupChange;
@@ -109,6 +117,11 @@ namespace TreeGrid.Wpf
         {
             DefaultStyleKeyProperty.OverrideMetadata(typeof(TreeGridControl),
                 new FrameworkPropertyMetadata(typeof(TreeGridControl)));
+
+#if OPENSILVER
+            EventManager.RegisterClassHandler<FrameworkElement>(Mouse.PreviewMouseDownEvent,
+                new MouseButtonEventHandler(OnPreviewRightButtonDownAnywhere), handledEventsToo: true);
+#endif
         }
 
         public TreeGridControl()
@@ -4759,7 +4772,7 @@ namespace TreeGrid.Wpf
                 outcome.HandledByHost, sourceUpdated));
         }
 
-        private void CancelRowDrag()        
+        private void CancelRowDrag()
         {
             _dragController.Cancel();
             RemoveDropAdorner();
@@ -4791,23 +4804,6 @@ namespace TreeGrid.Wpf
 #endif
 
             Focus();
-
-            // Right-clicking an unselected row selects it first, so menu commands act
-            // on what the user actually pointed at.
-            var containerPoint = e.GetPosition(_container);
-            var rowIndex = _container.RowIndexFromPoint(containerPoint);
-
-            if (rowIndex < 0 || rowIndex >= _dataSource.View.Count)
-                return;
-
-            var node = _dataSource.View[rowIndex];
-
-            if (!node.IsSelected)
-            {
-                var columnIndex = _container.ColumnIndexFromPoint(containerPoint);
-                _selection.HandlePointerDown(rowIndex, Math.Max(0, columnIndex), ModifierKeys.None);
-                _container.RefreshRowStates();
-            }
         }
 
         protected override void OnMouseRightButtonUp(MouseButtonEventArgs e)
@@ -4817,6 +4813,49 @@ namespace TreeGrid.Wpf
             if (ShowContextMenuAt(e.GetPosition(this)))
                 e.Handled = true;
         }
+
+#if OPENSILVER
+        /// <summary>
+        /// Reopens the context menu wherever a right-click lands, even when that
+        /// right-click lands on the menu's own popup.
+        /// <para>
+        /// While a popup is open, OpenSilver routes mouse input to the popup's
+        /// visual tree, so a right-click on the open menu never reaches this
+        /// control: <c>PopupService.HandleMouseButton</c> closes the menu and the
+        /// press is dropped, which is why a second right-click only closed the
+        /// menu and a third was needed to open it again. A <see cref="FrameworkElement"/>
+        /// class handler is the only hook that sees those presses, because the
+        /// popup root is a <see cref="FrameworkElement"/> in its own visual tree.
+        /// </para>
+        /// <para>
+        /// Every right-button press schedules a reopen at the press point. When
+        /// the press reaches the grid, <c>MouseRightButtonUp</c> has already
+        /// reopened the menu by the time the scheduled action runs, so it does
+        /// nothing; when the press was swallowed by the popup, the menu is closed
+        /// and the scheduled action reopens it at the new point.
+        /// </para>
+        /// </summary>
+        private static void OnPreviewRightButtonDownAnywhere(object sender, MouseButtonEventArgs e)
+        {
+            if (e.ChangedButton != MouseButton.Right)
+                return;
+
+            var grid = _contextMenuOwner;
+            if (grid == null || _reopenPending)
+                return;
+
+            var point = Mouse.GetPosition(grid);
+            _reopenPending = true;
+
+            grid.Dispatcher.BeginInvoke(() =>
+            {
+                _reopenPending = false;
+                var menu = grid._openContextMenu;
+                if (menu != null && !menu.IsOpen)
+                    grid.ShowContextMenuAt(point);
+            });
+        }
+#endif
 
         /// <summary>
         /// Opens the appropriate menu for a point in grid coordinates.
@@ -4883,6 +4922,20 @@ namespace TreeGrid.Wpf
 #else
             ContextMenu = args.ContextMenu;
 #endif
+            // Reset to false first: when a menu is already open, the right-button
+            // *down* closes it via PopupService.HandleMouseButton ->
+            // ContextMenu.OnOutsideClick, which sets IsOpen with
+            // SetCurrentValueInternal. That updates the effective value but leaves
+            // the local value stuck at true, so a plain IsOpen = true here would
+            // produce no change event and the menu would stay closed (requiring a
+            // second right-click). Clearing first makes the open always fire.
+#if OPENSILVER
+            // Track the open menu so the popup-click hook can reopen it (see
+            // OnPreviewRightButtonDownAnywhere).
+            _contextMenuOwner = this;
+            _openContextMenu = args.ContextMenu;
+#endif
+            args.ContextMenu.IsOpen = false;
             args.ContextMenu.IsOpen = true;
 
             return true;
